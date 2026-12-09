@@ -17,11 +17,11 @@ public class LocalMetadataProvider : IMetadataProvider
 
     public Task<Song> GetMetadataAsync(string path)
     {
-        var file = TagLib.File.Create(path);
+        using var file = TagLib.File.Create(path);
         var tag = file.Tag;
 
-        var title = tag.Title ?? Path.GetFileNameWithoutExtension(path);
-        var artist = tag.FirstPerformer ?? "Unknown";
+        var title = string.IsNullOrWhiteSpace(tag.Title) ? Path.GetFileNameWithoutExtension(path) : tag.Title;
+        var artist = string.IsNullOrWhiteSpace(tag.FirstPerformer) ? "Unknown" : tag.FirstPerformer;
         var duration = file.Properties.Duration;
 
         List<Artist> artists = [new Artist("local", artist)];

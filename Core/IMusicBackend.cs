@@ -7,7 +7,8 @@ namespace Core;
 /// </summary>
 public interface IMusicBackend
 {
-    Task PlayAsync(Song song);
+    /// <param name="loop">Repeat the song until it is stopped or replaced.</param>
+    Task PlayAsync(Song song, bool loop);
     Task PauseAsync();
     Task ResumeAsync();
     Task StopAsync();

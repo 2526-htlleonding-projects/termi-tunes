@@ -28,9 +28,9 @@ public class SpotifyPlayer : IMusicBackend, ILyricsProvider, ISpotifyAuthBackend
 
     private readonly SpotifyAuthStorage _storage = new();
 
-    public Task PlayAsync(Song song)
+    public Task PlayAsync(Song song, bool loop)
     {
-        Console.WriteLine($"Spotify play: {song.Title} - {song.Artist}");
+        Console.WriteLine($"Spotify play: {song.Title} - {song.Artist}{(loop ? " (loop)" : string.Empty)}");
         return Task.CompletedTask;
     }
 

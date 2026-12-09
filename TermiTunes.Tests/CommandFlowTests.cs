@@ -420,7 +420,7 @@ public class CommandFlowTests
         public int AuthCalls { get; private set; }
         public Song? LastPlayed { get; private set; }
 
-        public Task PlayAsync(Song song)
+        public Task PlayAsync(Song song, bool loop)
         {
             PlayCalls++;
             LastPlayed = song;

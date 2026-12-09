@@ -11,7 +11,7 @@ This repository contains a .NET solution for a terminal music player with local 
 
 - `CLI/` - command-line entrypoint and verb parsing
 - `Core/` - orchestration (`PlaybackController`, command implementations, DTOs)
-- `Data/` - persistence (`music.db` via `SongService`)
+- `Data/` - persistence (SQLite `music.db` via `SongService`)
 - `LocalPlayer/` - local playback and metadata integration
 - `SpotifyPlayer/` - Spotify backend (currently mocked)
 - `TUI/` - terminal UI placeholder
@@ -39,10 +39,15 @@ dotnet run --project CLI -- search -f "victory lap"
 
 TermiTunes uses the `LocalPlayer` backend for local files:
 
-- **Windows/macOS:** uses bundled native media runtime through LibVLC.
-- **Linux:** tries LibVLC first, then falls back to available system players:
-  - `ffplay` (best, supports many formats)
-  - `aplay` for `.wav`
+- First choice is an external player that keeps playing in the background after the command returns, so `pause`, `resume`, `stop` and `skip` work from later commands:
+  - `ffplay` on any OS (best, supports many formats and `--loop`)
+  - `aplay` (Linux) or `afplay` (macOS) for `.wav`
+- Without one of those, it falls back to LibVLC (bundled on Windows/macOS). LibVLC plays inside the command's own process, so `play` then stays in the foreground until the song ends; press Ctrl+C to stop it.
+
+### Where data lives
+
+- Library, playlists and playback state: `music.db` in the app data folder (`~/.local/share/termi-tunes/` on Linux). Set `TERMITUNES_DB` to use another file. A `music.db` left in the working directory by an older version is copied there once.
+- Local files found by `search` and `play <query>`: the working directory and its subfolders. Set `TERMITUNES_LIBRARY` to scan a fixed music folder instead.
 
 ### Add and play local songs
 
@@ -113,6 +118,8 @@ Use `dotnet run --project CLI -- <verb> [args]` where `<verb>` is one of the CLI
 - `h` -> `pause`
 - `r` -> `resume`
 - `s` -> `stop`
+
+`--loop` repeats the current song while it plays; `skip` still moves on to the next queued song. `back` steps further back through the play history each time.
 
 `lsongs` lists songs from the current playlist by default, or from a target playlist by name/index (example: `lsongs Recents`, `lsongs 0` or `lsongs '#0'`).
 
