@@ -9,7 +9,20 @@ namespace Data;
 
 public class SongService : IPlaybackStore
 {
-    private readonly string _connectionString = "Data Source=music.db";
+    private readonly string _connectionString;
+
+    /// <param name="databasePath">Path of the SQLite file; its directory is created if missing.</param>
+    public SongService(string databasePath)
+    {
+        var fullPath = Path.GetFullPath(databasePath);
+        var directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        _connectionString = new SQLiteConnectionStringBuilder { DataSource = fullPath }.ConnectionString;
+    }
 
     private sealed class SongRow
     {
@@ -115,8 +128,7 @@ public class SongService : IPlaybackStore
                   title = excluded.title,
                   artist = excluded.artist,
                   duration_seconds = excluded.duration_seconds,
-                  source_path = excluded.source_path,
-                  nickname = excluded.nickname;",
+                  source_path = excluded.source_path;",
             new
             {
                 song.Id,
@@ -128,18 +140,15 @@ public class SongService : IPlaybackStore
                 song.Nickname
             });
 
-        var existing = await db.QueryFirstOrDefaultAsync<(string SongId, int Source)>(
-            @"SELECT song_id AS SongId, source AS Source
-              FROM nicknames
-              WHERE nickname = @nickname;",
-            new { nickname = song.Nickname });
-
-        if (string.IsNullOrWhiteSpace(existing.SongId))
-        {
-            await db.ExecuteAsync(
-                "INSERT INTO nicknames (nickname, song_id, source) VALUES (@Nickname, @SongId, @Source);",
-                new { Nickname = song.Nickname, SongId = song.Id, Source = (int)song.Source });
-        }
+        // An existing song keeps its stored nickname (it may be a custom one set via cnick).
+        // Register that nickname only if the song has none yet and nobody else owns it;
+        // PlaybackController resolves collisions.
+        await db.ExecuteAsync(
+            @"INSERT OR IGNORE INTO nicknames (nickname, song_id, source)
+              SELECT nickname, id, source FROM songs
+              WHERE id = @SongId AND source = @Source AND nickname <> ''
+                AND NOT EXISTS (SELECT 1 FROM nicknames WHERE song_id = @SongId AND source = @Source);",
+            new { SongId = song.Id, Source = (int)song.Source });
     }
 
     public async Task<Song?> GetSongAsync(string songId, SongSource source)
@@ -173,13 +182,16 @@ public class SongService : IPlaybackStore
         var rows = await db.QueryAsync<SongRow>(
             @"SELECT id, source, title, artist, duration_seconds AS DurationSeconds, source_path AS SourcePath, nickname
               FROM songs
-              WHERE title LIKE @q OR artist LIKE @q OR nickname LIKE @q
+              WHERE title LIKE @q ESCAPE '\' OR artist LIKE @q ESCAPE '\' OR nickname LIKE @q ESCAPE '\'
               ORDER BY title
               LIMIT @limit;",
-            new { q = $"%{query}%", limit });
+            new { q = $"%{EscapeLike(query)}%", limit });
 
         return rows.Select(ToSong).ToList();
     }
+
+    private static string EscapeLike(string value)
+        => value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
 
     public async Task SetNicknameAsync(string songId, SongSource source, string nickname)
     {
@@ -190,12 +202,14 @@ public class SongService : IPlaybackStore
         }
 
         await using var db = new SQLiteConnection(_connectionString);
+        await db.OpenAsync();
+        await using var tx = await db.BeginTransactionAsync();
 
         var existing = await db.QueryFirstOrDefaultAsync<(string SongId, int Source)>(
             @"SELECT song_id AS SongId, source AS Source
               FROM nicknames
               WHERE nickname = @nickname;",
-            new { nickname = normalized });
+            new { nickname = normalized }, tx);
 
         if (!string.IsNullOrWhiteSpace(existing.SongId) &&
             !(string.Equals(existing.SongId, songId, StringComparison.Ordinal) && existing.Source == (int)source))
@@ -207,7 +221,8 @@ public class SongService : IPlaybackStore
             @"DELETE FROM nicknames WHERE song_id = @songId AND source = @source;
               INSERT INTO nicknames (nickname, song_id, source) VALUES (@nickname, @songId, @source);
               UPDATE songs SET nickname = @nickname WHERE id = @songId AND source = @source;",
-            new { nickname = normalized, songId, source = (int)source });
+            new { nickname = normalized, songId, source = (int)source }, tx);
+        await tx.CommitAsync();
     }
 
     public async Task<bool> NicknameExistsAsync(string nickname)

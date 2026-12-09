@@ -13,7 +13,7 @@ internal sealed class SpotifyAuthStorage
 
     public SpotifyAuthStorage()
     {
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.Create);
         if (string.IsNullOrWhiteSpace(appData))
         {
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -51,7 +51,24 @@ internal sealed class SpotifyAuthStorage
             var directory = Path.GetDirectoryName(_filePath) ?? throw new InvalidOperationException("Invalid auth storage path.");
             Directory.CreateDirectory(directory);
             var json = JsonSerializer.Serialize(data, JsonOptions);
-            await File.WriteAllTextAsync(_filePath, json);
+
+            // The file holds access and refresh tokens: readable by the owner only.
+            var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows())
+            {
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+
+            await using (var writer = new StreamWriter(_filePath, new System.Text.UTF8Encoding(false), options))
+            {
+                await writer.WriteAsync(json);
+            }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                // UnixCreateMode only applies to new files; tighten a file written by an older version too.
+                File.SetUnixFileMode(_filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

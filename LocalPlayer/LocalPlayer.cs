@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Core;
@@ -8,38 +9,32 @@ using LocalPlayer.Exceptions;
 namespace LocalPlayer;
 
 /// <summary>
-/// Cross-platform local audio backend with LibVLC as the primary engine and
-/// process-based fallback for environments without native LibVLC runtime.
+/// Cross-platform local audio backend.
+/// <para>
+/// Every CLI command runs in its own short-lived process, so playback has to outlive the process
+/// that started it. The backend therefore prefers an external player process (ffplay, aplay,
+/// afplay) whose identity is persisted, so later commands can pause, resume or stop it.
+/// When no external player is available it falls back to in-process LibVLC; that playback
+/// only lasts as long as the process, so the caller must wait for it with
+/// <see cref="WaitForInProcessPlaybackAsync"/>.
+/// </para>
 /// </summary>
 public sealed class LocalPlayer : IMusicBackend, IDisposable
 {
     private static readonly string ExternalPlayerStateFile = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.Create),
         "termi-tunes",
         "external-player.pid");
 
     private readonly object _sync = new();
-    private readonly LibVLC? _libVlc;
-    private readonly MediaPlayer? _player;
+    private LibVLC? _libVlc;
+    private MediaPlayer? _player;
+    private bool _libVlcUnavailable;
+    private bool _inProcessPlayback;
     private Process? _externalPlayer;
     private bool _disposed;
 
-    public LocalPlayer()
-    {
-        try
-        {
-            LibVLCSharp.Shared.Core.Initialize();
-            _libVlc = new LibVLC("--quiet");
-            _player = new MediaPlayer(_libVlc);
-        }
-        catch
-        {
-            _libVlc = null;
-            _player = null;
-        }
-    }
-
-    public Task PlayAsync(Song song)
+    public Task PlayAsync(Song song, bool loop)
     {
         EnsureNotDisposed();
 
@@ -53,25 +48,77 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
             throw new InvalidParameterException($"File not found: {song.SourcePath}");
         }
 
+        var fullPath = Path.GetFullPath(song.SourcePath);
+
         lock (_sync)
         {
             StopUnlocked();
 
-            if (_player != null && _libVlc != null)
+            var external = TryStartExternalPlayer(fullPath, loop);
+            if (external != null)
             {
-                using var media = new Media(_libVlc, new Uri(Path.GetFullPath(song.SourcePath)));
-                if (!_player.Play(media))
-                {
-                    throw new UnsupportedAudioFormatException($"Could not play local file: {song.SourcePath}");
-                }
-
+                _externalPlayer = external;
+                PersistExternalPlayer(external);
                 return Task.CompletedTask;
             }
 
-            _externalPlayer = StartExternalPlayer(song.SourcePath);
-            PersistExternalPlayerPid(_externalPlayer.Id);
+            if (!EnsureLibVlc())
+            {
+                throw new LocalBackendUnavailableException(
+                    "No usable local playback backend is available. Install ffplay for full format support.");
+            }
+
+            using var media = new Media(_libVlc!, new Uri(fullPath));
+            if (loop)
+            {
+                media.AddOption(":input-repeat=65535");
+            }
+
+            if (!_player!.Play(media))
+            {
+                throw new UnsupportedAudioFormatException($"Could not play local file: {song.SourcePath}");
+            }
+
+            _inProcessPlayback = true;
             return Task.CompletedTask;
         }
+    }
+
+    /// <summary>
+    /// Blocks until in-process (LibVLC) playback ends. Returns at once when playback runs in an
+    /// external player process, which keeps playing after this process exits.
+    /// </summary>
+    public Task WaitForInProcessPlaybackAsync()
+    {
+        MediaPlayer player;
+        lock (_sync)
+        {
+            if (!_inProcessPlayback || _player == null)
+            {
+                return Task.CompletedTask;
+            }
+
+            player = _player;
+        }
+
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Done(object? sender, EventArgs e) => finished.TrySetResult();
+        player.EndReached += Done;
+        player.Stopped += Done;
+        player.EncounteredError += Done;
+
+        if (player.State is VLCState.Ended or VLCState.Stopped or VLCState.Error)
+        {
+            finished.TrySetResult();
+        }
+
+        Console.WriteLine("Playing in the foreground (install ffplay for background playback). Press Ctrl+C to stop.");
+        return finished.Task.ContinueWith(_ =>
+        {
+            player.EndReached -= Done;
+            player.Stopped -= Done;
+            player.EncounteredError -= Done;
+        }, TaskScheduler.Default);
     }
 
     public Task PauseAsync()
@@ -80,25 +127,19 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
 
         lock (_sync)
         {
-            if (_player != null)
+            if (TryGetRunningExternalPlayer(out var external))
             {
-                if (_player.State is VLCState.Stopped or VLCState.NothingSpecial or VLCState.Error)
-                {
-                    throw new PlaybackStateException("pause", "stopped");
-                }
+                SendSignal(external.Id, "STOP");
+                return Task.CompletedTask;
+            }
 
+            if (_inProcessPlayback && _player is { State: VLCState.Playing or VLCState.Paused })
+            {
                 _player.SetPause(true);
                 return Task.CompletedTask;
             }
 
-            AttachExternalPlayerFromStateIfNeeded();
-            if (_externalPlayer == null || _externalPlayer.HasExited)
-            {
-                throw new PlaybackStateException("pause", "stopped");
-            }
-
-            SendSignal(_externalPlayer.Id, "STOP");
-            return Task.CompletedTask;
+            throw new PlaybackStateException("pause", "stopped");
         }
     }
 
@@ -108,25 +149,19 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
 
         lock (_sync)
         {
-            if (_player != null)
+            if (TryGetRunningExternalPlayer(out var external))
             {
-                if (_player.State is VLCState.Stopped or VLCState.NothingSpecial or VLCState.Error)
-                {
-                    throw new PlaybackStateException("resume", "stopped");
-                }
+                SendSignal(external.Id, "CONT");
+                return Task.CompletedTask;
+            }
 
+            if (_inProcessPlayback && _player is { State: VLCState.Playing or VLCState.Paused })
+            {
                 _player.SetPause(false);
                 return Task.CompletedTask;
             }
 
-            AttachExternalPlayerFromStateIfNeeded();
-            if (_externalPlayer == null || _externalPlayer.HasExited)
-            {
-                throw new PlaybackStateException("resume", "stopped");
-            }
-
-            SendSignal(_externalPlayer.Id, "CONT");
-            return Task.CompletedTask;
+            throw new PlaybackStateException("resume", "stopped");
         }
     }
 
@@ -141,13 +176,12 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
         }
     }
 
+    /// <summary>
+    /// Releases this process's resources. An external player keeps running on purpose:
+    /// it is stopped by a later stop command, not by the CLI process exiting.
+    /// </summary>
     public void Dispose()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
         lock (_sync)
         {
             if (_disposed)
@@ -155,74 +189,112 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
                 return;
             }
 
-            StopUnlocked();
+            _player?.Stop();
             _player?.Dispose();
             _libVlc?.Dispose();
+            _externalPlayer?.Dispose();
+            _externalPlayer = null;
             _disposed = true;
+        }
+    }
+
+    private bool EnsureLibVlc()
+    {
+        if (_player != null)
+        {
+            return true;
+        }
+
+        if (_libVlcUnavailable)
+        {
+            return false;
+        }
+
+        try
+        {
+            LibVLCSharp.Shared.Core.Initialize();
+            _libVlc = new LibVLC("--quiet");
+            _player = new MediaPlayer(_libVlc);
+            return true;
+        }
+        catch (Exception ex) when (ex is VLCException or DllNotFoundException or TypeInitializationException or BadImageFormatException)
+        {
+            _libVlc?.Dispose();
+            _libVlc = null;
+            _player = null;
+            _libVlcUnavailable = true;
+            return false;
         }
     }
 
     private void StopUnlocked()
     {
-        _player?.Stop();
-        AttachExternalPlayerFromStateIfNeeded();
-
-        if (_externalPlayer != null)
+        if (_inProcessPlayback)
         {
-            if (!_externalPlayer.HasExited)
-            {
-                _externalPlayer.Kill(true);
-                _externalPlayer.WaitForExit(2000);
-            }
-
-            _externalPlayer.Dispose();
-            _externalPlayer = null;
+            _player?.Stop();
+            _inProcessPlayback = false;
         }
 
+        if (TryGetRunningExternalPlayer(out var external))
+        {
+            external.Kill();
+            external.WaitForExit(2000);
+        }
+
+        _externalPlayer?.Dispose();
+        _externalPlayer = null;
         ClearExternalPlayerState();
     }
 
-    private static Process StartExternalPlayer(string sourcePath)
+    private static Process? TryStartExternalPlayer(string sourcePath, bool loop)
     {
+        var isWav = Path.GetExtension(sourcePath).Equals(".wav", StringComparison.OrdinalIgnoreCase);
+
         if (CommandExists("ffplay"))
         {
-            return StartProcess("ffplay", $"-nodisp -autoexit -loglevel error \"{sourcePath}\"");
+            List<string> args = ["-nodisp", "-autoexit", "-loglevel", "error"];
+            if (loop)
+            {
+                args.AddRange(["-loop", "0"]);
+            }
+
+            args.Add(sourcePath);
+            return StartProcess("ffplay", args);
         }
 
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) &&
-            Path.GetExtension(sourcePath).Equals(".wav", StringComparison.OrdinalIgnoreCase) &&
-            CommandExists("aplay"))
+        // aplay and afplay cannot loop; the song then plays once.
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && isWav && CommandExists("aplay"))
         {
-            return StartProcess("aplay", $"\"{sourcePath}\"");
+            return StartProcess("aplay", [sourcePath]);
         }
 
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) &&
-            Path.GetExtension(sourcePath).Equals(".wav", StringComparison.OrdinalIgnoreCase) &&
-            CommandExists("afplay"))
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && isWav && CommandExists("afplay"))
         {
-            return StartProcess("afplay", $"\"{sourcePath}\"");
+            return StartProcess("afplay", [sourcePath]);
         }
 
-        throw new LocalBackendUnavailableException(
-            "No usable local playback backend is available. Install ffplay for full format support.");
+        return null;
     }
 
-    private static Process StartProcess(string fileName, string arguments)
+    private static Process StartProcess(string fileName, IEnumerable<string> arguments)
     {
-        var process = new Process
+        var startInfo = new ProcessStartInfo
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                UseShellExecute = false,
-                RedirectStandardInput = false,
-                RedirectStandardOutput = false,
-                RedirectStandardError = false,
-                CreateNoWindow = true
-            }
+            FileName = fileName,
+            UseShellExecute = false,
+            RedirectStandardInput = false,
+            RedirectStandardOutput = false,
+            RedirectStandardError = false,
+            CreateNoWindow = true
         };
 
+        // ArgumentList passes each argument verbatim, so quotes or spaces in paths are safe.
+        foreach (var argument in arguments)
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+
+        var process = new Process { StartInfo = startInfo };
         if (!process.Start())
         {
             throw new LocalBackendUnavailableException($"Could not start local player process: {fileName}");
@@ -240,15 +312,23 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
             StartInfo = new ProcessStartInfo
             {
                 FileName = checker,
-                Arguments = command,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true
             }
         };
+        process.StartInfo.ArgumentList.Add(command);
 
-        process.Start();
+        try
+        {
+            process.Start();
+        }
+        catch (Win32Exception)
+        {
+            return false;
+        }
+
         process.WaitForExit();
         return process.ExitCode == 0;
     }
@@ -265,13 +345,15 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
             StartInfo = new ProcessStartInfo
             {
                 FileName = "kill",
-                Arguments = $"-s {signal} {pid}",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true
             }
         };
+        process.StartInfo.ArgumentList.Add("-s");
+        process.StartInfo.ArgumentList.Add(signal);
+        process.StartInfo.ArgumentList.Add(pid.ToString());
 
         process.Start();
         process.WaitForExit();
@@ -282,62 +364,96 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
         }
     }
 
-    private void AttachExternalPlayerFromStateIfNeeded()
+    /// <summary>
+    /// Finds the running external player: the one this process started, or the one recorded in
+    /// the state file by an earlier command. A recorded process only counts if its name and start
+    /// time still match, so a reused process id never leads to signalling or killing another program.
+    /// </summary>
+    private bool TryGetRunningExternalPlayer(out Process process)
     {
         if (_externalPlayer is { HasExited: false })
         {
-            return;
+            process = _externalPlayer;
+            return true;
         }
 
-        if (!File.Exists(ExternalPlayerStateFile))
+        process = null!;
+        var recorded = ReadExternalPlayerState();
+        if (recorded == null)
         {
-            return;
+            return false;
         }
 
-        int pid;
+        Process candidate;
         try
         {
-            var text = File.ReadAllText(ExternalPlayerStateFile).Trim();
-            if (!int.TryParse(text, out pid) || pid <= 0)
-            {
-                ClearExternalPlayerState();
-                return;
-            }
+            candidate = Process.GetProcessById(recorded.Value.Pid);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
             ClearExternalPlayerState();
-            return;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            ClearExternalPlayerState();
-            return;
+            return false;
         }
 
+        if (candidate.HasExited || !IsSameProcess(candidate, recorded.Value.Name, recorded.Value.StartTicks))
+        {
+            candidate.Dispose();
+            ClearExternalPlayerState();
+            return false;
+        }
+
+        _externalPlayer?.Dispose();
+        _externalPlayer = candidate;
+        process = candidate;
+        return true;
+    }
+
+    private static bool IsSameProcess(Process process, string name, long startTicks)
+    {
         try
         {
-            var process = Process.GetProcessById(pid);
-            if (process.HasExited)
+            if (!string.Equals(process.ProcessName, name, StringComparison.Ordinal))
             {
-                process.Dispose();
-                ClearExternalPlayerState();
-                return;
+                return false;
             }
 
-            _externalPlayer = process;
+            return Math.Abs(process.StartTime.ToUniversalTime().Ticks - startTicks) < TimeSpan.TicksPerSecond;
         }
-        catch (ArgumentException)
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
         {
-            ClearExternalPlayerState();
-        }
-        catch (InvalidOperationException)
-        {
-            ClearExternalPlayerState();
+            return false;
         }
     }
 
-    private static void PersistExternalPlayerPid(int pid)
+    private static (int Pid, string Name, long StartTicks)? ReadExternalPlayerState()
+    {
+        if (!File.Exists(ExternalPlayerStateFile))
+        {
+            return null;
+        }
+
+        try
+        {
+            var lines = File.ReadAllLines(ExternalPlayerStateFile);
+            if (lines.Length >= 3 &&
+                int.TryParse(lines[0].Trim(), out var pid) && pid > 0 &&
+                lines[1].Trim().Length > 0 &&
+                long.TryParse(lines[2].Trim(), out var startTicks))
+            {
+                return (pid, lines[1].Trim(), startTicks);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Unreadable state is treated like no state.
+        }
+
+        // Older single-line files (pid only) cannot be verified, so they are discarded.
+        ClearExternalPlayerState();
+        return null;
+    }
+
+    private static void PersistExternalPlayer(Process process)
     {
         var directory = Path.GetDirectoryName(ExternalPlayerStateFile);
         if (string.IsNullOrWhiteSpace(directory))
@@ -345,18 +461,29 @@ public sealed class LocalPlayer : IMusicBackend, IDisposable
             throw new LocalBackendUnavailableException("Could not persist local player state.");
         }
 
+        string name;
+        long startTicks;
+        try
+        {
+            name = process.ProcessName;
+            startTicks = process.StartTime.ToUniversalTime().Ticks;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+        {
+            // The player exited immediately (e.g. unreadable file); nothing to track.
+            return;
+        }
+
         Directory.CreateDirectory(directory);
-        File.WriteAllText(ExternalPlayerStateFile, pid.ToString());
+        File.WriteAllLines(ExternalPlayerStateFile, [process.Id.ToString(), name, startTicks.ToString()]);
     }
 
     private static void ClearExternalPlayerState()
     {
-        if (!File.Exists(ExternalPlayerStateFile))
+        if (File.Exists(ExternalPlayerStateFile))
         {
-            return;
+            File.Delete(ExternalPlayerStateFile);
         }
-
-        File.Delete(ExternalPlayerStateFile);
     }
 
     private void EnsureNotDisposed()

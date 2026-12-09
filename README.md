@@ -11,9 +11,10 @@ This repository contains a .NET solution for a terminal music player with local 
 
 - `CLI/` - command-line entrypoint and verb parsing
 - `Core/` - orchestration (`PlaybackController`, command implementations, DTOs)
-- `Data/` - persistence (`music.db` via `SongService`)
+- `Data/` - persistence (SQLite `music.db` via `SongService`)
 - `LocalPlayer/` - local playback and metadata integration
 - `SpotifyPlayer/` - Spotify backend (currently mocked)
+- `SubsonicPlayer/` - (Open)Subsonic backend (Navidrome, Gonic, Airsonic, ...)
 - `TUI/` - terminal UI placeholder
 
 ## Build and test
@@ -39,10 +40,15 @@ dotnet run --project CLI -- search -f "victory lap"
 
 TermiTunes uses the `LocalPlayer` backend for local files:
 
-- **Windows/macOS:** uses bundled native media runtime through LibVLC.
-- **Linux:** tries LibVLC first, then falls back to available system players:
-  - `ffplay` (best, supports many formats)
-  - `aplay` for `.wav`
+- First choice is an external player that keeps playing in the background after the command returns, so `pause`, `resume`, `stop` and `skip` work from later commands:
+  - `ffplay` on any OS (best, supports many formats and `--loop`)
+  - `aplay` (Linux) or `afplay` (macOS) for `.wav`
+- Without one of those, it falls back to LibVLC (bundled on Windows/macOS). LibVLC plays inside the command's own process, so `play` then stays in the foreground until the song ends; press Ctrl+C to stop it.
+
+### Where data lives
+
+- Library, playlists and playback state: `music.db` in the app data folder (`~/.local/share/termi-tunes/` on Linux). Set `TERMITUNES_DB` to use another file. A `music.db` left in the working directory by an older version is copied there once.
+- Local files found by `search` and `play <query>`: the working directory and its subfolders. Set `TERMITUNES_LIBRARY` to scan a fixed music folder instead.
 
 ### Add and play local songs
 
@@ -78,6 +84,24 @@ For non-`.wav` local playback on Linux, install `ffplay` (ffmpeg package).
 
 Run `spotify-auth` to initialize Spotify OAuth. The CLI prompts for your Spotify Client ID, opens the browser for consent, waits for a local callback, and falls back to manual redirect-URL paste if needed. Tokens are stored in a separate local file at `~/.config/termi-tunes/spotify-auth.json`.
 
+### OpenSubsonic servers
+
+TermiTunes can search and play songs from any (Open)Subsonic server, such as Navidrome, Gonic or Airsonic. Log in once:
+
+```bash
+dotnet run --project CLI -- subsonic-auth https://music.example.com -u alice   # asks for the password
+dotnet run --project CLI -- subsonic-auth https://music.example.com --api-key  # OpenSubsonic API key instead
+dotnet run --project CLI -- subsonic-auth --logout
+```
+
+The password or key is asked for without echo, or read from `TERMITUNES_SUBSONIC_PASSWORD` / `TERMITUNES_SUBSONIC_API_KEY`, so it never has to be typed as an argument. The login is checked against the server before it is saved.
+
+After that, `search`, `play`, `queue` and `add` also find songs on the server once local matches run out. Server songs get nicknames and can be put in playlists like local ones. Search still works offline: an unreachable server only prints a warning.
+
+- Login: `~/.config/termi-tunes/subsonic.json`, readable by the owner only. With a password, only the salted token (`md5(password + salt)`) is stored, never the password itself. That token still logs in to the server, so treat the file as a secret.
+- Playback: a song is downloaded to `~/.cache/termi-tunes/subsonic/` (or `$XDG_CACHE_HOME`) and played by the local player, so pause, resume, stop and background playback work as for local files. The cache keeps the 100 most recently played songs.
+- Use `https`: with plain `http`, the login token travels unencrypted.
+
 ### Important
 
 `run` is **not** a TermiTunes verb.  
@@ -103,6 +127,7 @@ Use `dotnet run --project CLI -- <verb> [args]` where `<verb>` is one of the CLI
 - `ctheme <themeName>`
 - `spotify-auth`
 - `spotify`
+- `subsonic-auth [serverUrl] [-u user] [--api-key] [--logout]`
 - `local`
 - `cdevice <deviceName>`
 - `ldevice`
@@ -113,6 +138,8 @@ Use `dotnet run --project CLI -- <verb> [args]` where `<verb>` is one of the CLI
 - `h` -> `pause`
 - `r` -> `resume`
 - `s` -> `stop`
+
+`--loop` repeats the current song while it plays; `skip` still moves on to the next queued song. `back` steps further back through the play history each time.
 
 `lsongs` lists songs from the current playlist by default, or from a target playlist by name/index (example: `lsongs Recents`, `lsongs 0` or `lsongs '#0'`).
 

@@ -1,6 +1,5 @@
 using Core.Dto;
 using Core.Exceptions;
-using System.Text.RegularExpressions;
 
 namespace Core;
 
@@ -17,6 +16,8 @@ public class PlaybackController
     private readonly IMetadataProvider _localMetadata;
     private readonly ILyricsProvider _lyricsProvider;
     private readonly string _libraryRoot;
+    private readonly IMusicBackend? _subsonic;
+    private readonly ICatalogProvider? _subsonicCatalog;
     private readonly Random _random = new();
 
     public PlaybackController(
@@ -25,7 +26,9 @@ public class PlaybackController
         IPlaybackStore store,
         IMetadataProvider localMetadata,
         ILyricsProvider lyricsProvider,
-        string libraryRoot)
+        string libraryRoot,
+        IMusicBackend? subsonic = null,
+        ICatalogProvider? subsonicCatalog = null)
     {
         _local = local;
         _spotify = spotify;
@@ -33,24 +36,51 @@ public class PlaybackController
         _localMetadata = localMetadata;
         _lyricsProvider = lyricsProvider;
         _libraryRoot = libraryRoot;
+        _subsonic = subsonic;
+        _subsonicCatalog = subsonicCatalog;
     }
 
     public Task InitializeAsync() => _store.InitializeAsync();
 
-    private static string SanitizeNickname(string value)
-        => Regex.Replace(value.ToLowerInvariant(), @"[^a-z0-9]+", "_").Trim('_');
-
     private static bool LooksLikePlaylistIndex(string target)
         => target.StartsWith('#') && int.TryParse(target[1..], out _);
 
-    private static bool TryParsePlaylistIndex(string selector, out int index)
+    /// <summary>
+    /// Resolves a playlist selector to the stored playlist name: "#index" first, then a
+    /// case-insensitive name match, then (if allowed) a bare index. Null if nothing matches.
+    /// </summary>
+    /// <exception cref="InvalidSongParameterException">The selector is an index out of range.</exception>
+    private async Task<string?> FindPlaylistAsync(string selector, bool allowBareIndex = false)
     {
-        if (selector.StartsWith('#'))
+        var playlists = await _store.GetPlaylistsAsync();
+
+        string? PlaylistAt(int index)
         {
-            return int.TryParse(selector[1..], out index);
+            if (index < 0 || index >= playlists.Count)
+            {
+                throw new InvalidSongParameterException($"playlist index {selector}");
+            }
+
+            return playlists[index];
         }
 
-        return int.TryParse(selector, out index);
+        if (LooksLikePlaylistIndex(selector))
+        {
+            return PlaylistAt(int.Parse(selector[1..]));
+        }
+
+        var byName = playlists.FirstOrDefault(p => string.Equals(p, selector, StringComparison.OrdinalIgnoreCase));
+        if (byName != null)
+        {
+            return byName;
+        }
+
+        if (allowBareIndex && int.TryParse(selector, out var bareIndex))
+        {
+            return PlaylistAt(bareIndex);
+        }
+
+        return null;
     }
 
     private async Task<Song> SelectPlaylistSongAsync(IReadOnlyList<Song> songs, bool shuffle, bool smartShuffle)
@@ -62,17 +92,17 @@ public class PlaybackController
 
         if (smartShuffle)
         {
+            // Pick randomly, but never repeat the song that is playing right now (unless it is the only one).
             var current = await _store.GetCurrentSongAsync();
-            if (current != null)
+            IReadOnlyList<Song> candidates = current == null
+                ? songs
+                : songs.Where(s => !s.Equals(current)).ToList();
+            if (candidates.Count == 0)
             {
-                var next = songs.FirstOrDefault(s => !s.Equals(current));
-                if (next != null)
-                {
-                    return next;
-                }
+                candidates = songs;
             }
 
-            return songs[_random.Next(songs.Count)];
+            return candidates[_random.Next(candidates.Count)];
         }
 
         if (shuffle)
@@ -83,26 +113,8 @@ public class PlaybackController
         return songs[0];
     }
 
-    private async Task<Song> ResolvePlaylistSongAsync(string target, bool shuffle, bool smartShuffle)
+    private async Task<Song> ResolvePlaylistSongAsync(string playlistName, bool shuffle, bool smartShuffle)
     {
-        string playlistName;
-
-        if (LooksLikePlaylistIndex(target))
-        {
-            var playlists = await _store.GetPlaylistsAsync();
-            var index = int.Parse(target[1..]);
-            if (index < 0 || index >= playlists.Count)
-            {
-                throw new InvalidSongParameterException($"playlist index {target}");
-            }
-
-            playlistName = playlists[index];
-        }
-        else
-        {
-            playlistName = target;
-        }
-
         var songs = await _store.GetPlaylistSongsAsync(playlistName);
         if (songs.Count == 0)
         {
@@ -162,31 +174,43 @@ public class PlaybackController
 
     private async Task<Song> BuildLocalSongAsync(string path)
     {
+        // Store absolute paths so the song can be played again from any working directory.
+        var fullPath = Path.GetFullPath(path);
+
         Song song;
         try
         {
-            song = await _localMetadata.GetMetadataAsync(path);
+            song = await _localMetadata.GetMetadataAsync(fullPath);
         }
         catch
         {
-            var name = Path.GetFileNameWithoutExtension(path);
-            song = SongFactory.CreateLocal(name, "Unknown", TimeSpan.Zero, path, [new Artist("unknown", "Unknown")]);
+            var name = Path.GetFileNameWithoutExtension(fullPath);
+            song = SongFactory.CreateLocal(name, "Unknown", TimeSpan.Zero, fullPath, [new Artist("unknown", "Unknown")]);
         }
 
         await _store.UpsertSongAsync(song);
-        return song;
+        await EnsureUniqueNicknameAsync(song);
+
+        // Return the stored version: it carries the song's real (possibly custom) nickname.
+        return await _store.GetSongAsync(song.Id, song.Source) ?? song;
     }
 
     private async Task<IReadOnlyList<Song>> SearchLibraryAsync(string query, int limit = 10)
     {
         var fromStore = await _store.SearchSongsAsync(query, limit);
         var songs = new List<Song>(fromStore);
+        if (songs.Count >= limit)
+        {
+            return songs;
+        }
+
         var existing = new HashSet<string>(songs.Select(s => $"{s.Source}:{s.Id}"));
+        var knownPaths = new HashSet<string>(songs.Select(s => s.SourcePath).Where(p => p.Length > 0));
 
         foreach (var file in EnumerateAudioFiles(_libraryRoot))
         {
             var fileName = Path.GetFileNameWithoutExtension(file);
-            if (!fileName.Contains(query, StringComparison.OrdinalIgnoreCase))
+            if (!fileName.Contains(query, StringComparison.OrdinalIgnoreCase) || knownPaths.Contains(file))
             {
                 continue;
             }
@@ -203,7 +227,51 @@ public class PlaybackController
             }
         }
 
+        if (songs.Count < limit)
+        {
+            await AddSubsonicResultsAsync(query, limit, songs, existing);
+        }
+
         return songs;
+    }
+
+    /// <summary>
+    /// Tops up <paramref name="songs"/> with matches from the Subsonic server, if one is set up.
+    /// A server that cannot be reached does not break the search: local results are still returned.
+    /// </summary>
+    private async Task AddSubsonicResultsAsync(string query, int limit, List<Song> songs, HashSet<string> existing)
+    {
+        if (_subsonicCatalog is not { IsConfigured: true })
+        {
+            return;
+        }
+
+        IReadOnlyList<Song> remote;
+        try
+        {
+            remote = await _subsonicCatalog.SearchAsync(query, limit);
+        }
+        catch (RemoteServiceException ex)
+        {
+            Console.Error.WriteLine($"Subsonic search skipped: {ex.Message}");
+            return;
+        }
+
+        foreach (var found in remote)
+        {
+            if (!existing.Add($"{found.Source}:{found.Id}"))
+            {
+                continue;
+            }
+
+            await _store.UpsertSongAsync(found);
+            await EnsureUniqueNicknameAsync(found);
+            songs.Add(await _store.GetSongAsync(found.Id, found.Source) ?? found);
+            if (songs.Count >= limit)
+            {
+                break;
+            }
+        }
     }
 
     public async Task<IReadOnlyList<Song>> SearchCatalog(string query, int limit = 10)
@@ -255,10 +323,19 @@ public class PlaybackController
         return ranked;
     }
 
-    private async Task<Song> ResolveTargetAsync(string target, bool shuffle, bool smartShuffle)
+    /// <param name="allowPlaylists">
+    /// When false, the target always means a single song: playlist names and "#index" are not
+    /// interpreted, and the current playlist is not changed (used by add and queue).
+    /// </param>
+    private async Task<Song> ResolveTargetAsync(string target, bool shuffle, bool smartShuffle, bool allowPlaylists = true)
     {
         if (string.IsNullOrWhiteSpace(target))
         {
+            if (!allowPlaylists)
+            {
+                throw new InvalidSongParameterException("target");
+            }
+
             var playlist = await _store.GetCurrentPlaylistAsync();
             if (string.IsNullOrWhiteSpace(playlist))
             {
@@ -276,22 +353,30 @@ public class PlaybackController
 
         target = target.Trim();
 
-        if (LooksLikePlaylistIndex(target))
+        if (allowPlaylists && LooksLikePlaylistIndex(target))
         {
-            return await ResolvePlaylistSongAsync(target, shuffle, smartShuffle);
+            var indexed = await FindPlaylistAsync(target);
+            return await ResolvePlaylistSongAsync(indexed!, shuffle, smartShuffle);
         }
 
-        var byNick = await _store.GetSongByNicknameAsync(target);
+        var byNick = await FindSongByNicknameAsync(target);
         if (byNick != null)
         {
             return byNick;
         }
 
-        var playlistCandidates = await _store.GetPlaylistSongsAsync(target);
-        if (playlistCandidates.Count > 0)
+        if (allowPlaylists)
         {
-            await _store.SetCurrentPlaylistAsync(target);
-            return await SelectPlaylistSongAsync(playlistCandidates, shuffle, smartShuffle);
+            var playlistName = await FindPlaylistAsync(target);
+            if (playlistName != null)
+            {
+                var playlistCandidates = await _store.GetPlaylistSongsAsync(playlistName);
+                if (playlistCandidates.Count > 0)
+                {
+                    await _store.SetCurrentPlaylistAsync(playlistName);
+                    return await SelectPlaylistSongAsync(playlistCandidates, shuffle, smartShuffle);
+                }
+            }
         }
 
         if (File.Exists(target))
@@ -308,32 +393,83 @@ public class PlaybackController
         return results[0];
     }
 
+    /// <summary>
+    /// Looks a song up by nickname as typed, then by its normalized form ("Victory Lap" -> "victory_lap").
+    /// </summary>
+    private async Task<Song?> FindSongByNicknameAsync(string nickname)
+    {
+        var song = await _store.GetSongByNicknameAsync(nickname);
+        if (song != null)
+        {
+            return song;
+        }
+
+        var normalized = SongFactory.GenerateDefaultNickname(nickname);
+        if (normalized.Length == 0 || normalized == nickname)
+        {
+            return null;
+        }
+
+        return await _store.GetSongByNicknameAsync(normalized);
+    }
+
+    private async Task<bool> OwnsNicknameAsync(Song song, string nickname)
+    {
+        var owner = await _store.GetSongByNicknameAsync(nickname);
+        return owner != null && owner.Equals(song);
+    }
+
+    private async Task<bool> IsNicknameFreeForAsync(Song song, string nickname)
+        => !await _store.NicknameExistsAsync(nickname) || await OwnsNicknameAsync(song, nickname);
+
+    /// <summary>
+    /// Makes sure the stored song owns a usable nickname. A song that already owns its nickname
+    /// (including a custom one set via cnick) keeps it; otherwise it gets the first free one of
+    /// title, title_artist, title_artist_2, ...
+    /// </summary>
     private async Task EnsureUniqueNicknameAsync(Song song)
     {
-        var baseNick = SongFactory.GenerateDefaultNickname(song.Title);
-        var candidate = baseNick;
-        var suffix = SanitizeNickname(song.Artist);
-        var counter = 2;
-
-        while (await _store.NicknameExistsAsync(candidate))
+        var stored = await _store.GetSongAsync(song.Id, song.Source) ?? song;
+        if (stored.Nickname.Length > 0 && await OwnsNicknameAsync(stored, stored.Nickname))
         {
-            candidate = string.IsNullOrWhiteSpace(suffix)
-                ? $"{baseNick}_{counter++}"
-                : $"{baseNick}_{suffix}";
+            return;
+        }
 
-            if (candidate == $"{baseNick}_{suffix}")
+        var baseNick = SongFactory.GenerateDefaultNickname(stored.Title);
+        if (baseNick.Length == 0)
+        {
+            baseNick = "track";
+        }
+
+        var artist = SongFactory.GenerateDefaultNickname(stored.Artist);
+        var prefix = artist.Length == 0 ? baseNick : $"{baseNick}_{artist}";
+
+        foreach (var candidate in new[] { baseNick, prefix })
+        {
+            if (await IsNicknameFreeForAsync(stored, candidate))
             {
-                suffix = $"{suffix}_{counter++}";
+                await _store.SetNicknameAsync(stored.Id, stored.Source, candidate);
+                return;
             }
         }
 
-        if (!string.Equals(song.Nickname, candidate, StringComparison.Ordinal))
+        for (var counter = 2; ; counter++)
         {
-            await _store.SetNicknameAsync(song.Id, song.Source, candidate);
+            var candidate = $"{prefix}_{counter}";
+            if (await IsNicknameFreeForAsync(stored, candidate))
+            {
+                await _store.SetNicknameAsync(stored.Id, stored.Source, candidate);
+                return;
+            }
         }
     }
 
-    private IMusicBackend BackendFor(Song song) => song.Source == SPOTIFY ? _spotify : _local;
+    private IMusicBackend BackendFor(Song song) => song.Source switch
+    {
+        SPOTIFY => _spotify,
+        SongSource.Subsonic => _subsonic ?? throw new BackendUnavailableException("subsonic"),
+        _ => _local
+    };
 
     private async Task<bool> IsSpotifyOnlyModeAsync()
         => string.Equals(await _store.GetSettingAsync("mode"), "spotify", StringComparison.OrdinalIgnoreCase);
@@ -365,15 +501,26 @@ public class PlaybackController
     /// <exception cref="NotImplementedException"></exception>
     public Task Play(Song song, bool shuffle, bool loop = false, bool smartShuffle = false)
     {
-        return PlayInternal(song, shuffle, loop, smartShuffle);
+        return PlayInternal(song, shuffle, loop, smartShuffle, recordHistory: true);
     }
 
-    private async Task PlayInternal(Song song, bool shuffle, bool loop, bool smartShuffle)
+    /// <param name="recordHistory">False when going back, so repeated "back" walks further into history.</param>
+    private async Task PlayInternal(Song song, bool shuffle, bool loop, bool smartShuffle, bool recordHistory)
     {
         await EnsureSongModeCompatibilityAsync(song);
 
         var previous = await _store.GetCurrentSongAsync();
-        if (previous != null && !previous.Equals(song))
+        var backend = BackendFor(song);
+        if (previous != null && BackendFor(previous) != backend)
+        {
+            await BackendFor(previous).StopAsync();
+        }
+
+        // Start playback before touching stored state, so a failed play (missing file,
+        // no player installed) does not leave the store claiming the song is playing.
+        await backend.PlayAsync(song, loop);
+
+        if (recordHistory && previous != null && !previous.Equals(song))
         {
             await _store.PushHistoryAsync(previous);
         }
@@ -386,8 +533,6 @@ public class PlaybackController
         await _store.SetSettingAsync("loop", loop ? "true" : "false");
         await _store.SetSettingAsync("playback_state", PlaybackState.Playing.ToString());
         await _store.AddSongToPlaylistAsync("Recents", song);
-
-        await BackendFor(song).PlayAsync(song);
     }
     /// <summary>
     /// Pause the playback.
@@ -453,22 +598,8 @@ public class PlaybackController
 
     private async Task PlayNextInternal()
     {
+        // Skip always moves on, even in loop mode: loop repeats the song while it plays.
         var loop = string.Equals(await _store.GetSettingAsync("loop"), "true", StringComparison.OrdinalIgnoreCase);
-        if (loop)
-        {
-            var current = await _store.GetCurrentSongAsync();
-            if (current != null)
-            {
-                var shuffleModeLoop = await _store.GetSettingAsync("shuffle_mode");
-                await Play(
-                    current,
-                    string.Equals(shuffleModeLoop, "shuffle", StringComparison.OrdinalIgnoreCase),
-                    loop: true,
-                    smartShuffle: string.Equals(shuffleModeLoop, "smart", StringComparison.OrdinalIgnoreCase));
-                return;
-            }
-        }
-
         var song = await _store.DequeueAsync();
         if (song == null)
         {
@@ -503,11 +634,12 @@ public class PlaybackController
 
         var loop = string.Equals(await _store.GetSettingAsync("loop"), "true", StringComparison.OrdinalIgnoreCase);
         var shuffleMode = await _store.GetSettingAsync("shuffle_mode");
-        await Play(
+        await PlayInternal(
             song,
             string.Equals(shuffleMode, "shuffle", StringComparison.OrdinalIgnoreCase),
             loop,
-            string.Equals(shuffleMode, "smart", StringComparison.OrdinalIgnoreCase));
+            string.Equals(shuffleMode, "smart", StringComparison.OrdinalIgnoreCase),
+            recordHistory: false);
     }
 
     public async Task<Song> Search(string target, bool shuffle = false, bool smartShuffle = false)
@@ -536,12 +668,12 @@ public class PlaybackController
         }
         else
         {
-            song = await ResolveTargetAsync(target, false, false);
+            song = await ResolveTargetAsync(target, false, false, allowPlaylists: false);
         }
 
         var targetPlaylist = string.IsNullOrWhiteSpace(playlist)
             ? (await _store.GetCurrentPlaylistAsync()) ?? "Recents"
-            : playlist.Trim();
+            : (await FindPlaylistAsync(playlist.Trim())) ?? playlist.Trim();
 
         await _store.AddSongToPlaylistAsync(targetPlaylist, song);
         await _store.SetCurrentPlaylistAsync(targetPlaylist);
@@ -550,30 +682,19 @@ public class PlaybackController
 
     public async Task ChangeNick(string target, string nick)
     {
-        var song = await _store.GetSongByNicknameAsync(target);
+        var song = await FindSongByNicknameAsync(target);
         if (song == null)
         {
             throw new InvalidSongParameterException($"song nickname '{target}'");
         }
 
         await _store.SetNicknameAsync(song.Id, song.Source, nick.Trim());
-        Console.WriteLine($"Nickname '{target}' changed to '{nick}'.");
+        Console.WriteLine($"Nickname '{song.Nickname}' changed to '{SongFactory.GenerateDefaultNickname(nick)}'.");
     }
 
     public async Task ChangePlaylist(string name)
     {
-        var playlistName = name.Trim();
-        if (LooksLikePlaylistIndex(playlistName))
-        {
-            var playlists = await _store.GetPlaylistsAsync();
-            var index = int.Parse(playlistName[1..]);
-            if (index < 0 || index >= playlists.Count)
-            {
-                throw new InvalidSongParameterException($"playlist index {playlistName}");
-            }
-
-            playlistName = playlists[index];
-        }
+        var playlistName = (await FindPlaylistAsync(name.Trim())) ?? name.Trim();
 
         await _store.EnsurePlaylistAsync(playlistName);
         await _store.SetCurrentPlaylistAsync(playlistName);
@@ -588,27 +709,15 @@ public class PlaybackController
     public async Task<IReadOnlyList<Song>> ListSongs(string? playlistSelector)
     {
         string playlistName;
-        var playlists = await _store.GetPlaylistsAsync();
         if (string.IsNullOrWhiteSpace(playlistSelector))
         {
             playlistName = (await _store.GetCurrentPlaylistAsync()) ?? "Recents";
         }
         else
         {
-            playlistName = playlistSelector.Trim();
-            if (TryParsePlaylistIndex(playlistName, out var index))
-            {
-                if (index < 0 || index >= playlists.Count)
-                {
-                    throw new InvalidSongParameterException($"playlist index {playlistName}");
-                }
-
-                playlistName = playlists[index];
-            }
-            else if (!playlists.Contains(playlistName, StringComparer.OrdinalIgnoreCase))
-            {
-                throw new InvalidSongParameterException($"playlist '{playlistName}'");
-            }
+            var selector = playlistSelector.Trim();
+            playlistName = await FindPlaylistAsync(selector, allowBareIndex: true)
+                           ?? throw new InvalidSongParameterException($"playlist '{selector}'");
         }
 
         return await _store.GetPlaylistSongsAsync(playlistName);
@@ -616,7 +725,7 @@ public class PlaybackController
 
     public async Task Queue(string target)
     {
-        var song = await ResolveTargetAsync(target, false, false);
+        var song = await ResolveTargetAsync(target, false, false, allowPlaylists: false);
         await _store.EnqueueAsync(song);
         Console.WriteLine($"Queued '{song.Title}' by {song.Artist}.");
     }
@@ -678,6 +787,22 @@ public class PlaybackController
         }
 
         await authBackend.AuthenticateAsync();
+    }
+
+    private ISubsonicAuthBackend SubsonicAuthBackend()
+        => _subsonic as ISubsonicAuthBackend
+           ?? throw new InvalidPlaybackStateException("connect to subsonic", "subsonic backend does not support login");
+
+    public async Task SubsonicLogin(string serverUrl, string? username, string? password, string? apiKey)
+    {
+        var server = await SubsonicAuthBackend().LoginAsync(serverUrl, username, password, apiKey);
+        Console.WriteLine($"Connected to {server}. Subsonic songs now show up in search and play.");
+    }
+
+    public async Task SubsonicLogout()
+    {
+        var removed = await SubsonicAuthBackend().LogoutAsync();
+        Console.WriteLine(removed ? "Subsonic credentials removed." : "No Subsonic server was set up.");
     }
 }
 
