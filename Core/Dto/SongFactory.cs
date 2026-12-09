@@ -54,12 +54,13 @@ public static class SongFactory
     }
 
     /// <summary>
-    /// Generates a unique ID for a song.
+    /// Normalizes text into a nickname: lowercase ASCII letters and digits joined by underscores.
+    /// Returns an empty string when the text has no such characters (e.g. a non-Latin title).
     /// </summary>
     /// <param name="title"></param>
     /// <returns></returns>
     public static string GenerateDefaultNickname(string title)
     {
-        return System.Text.RegularExpressions.Regex.Replace(title.ToLower(), @"[^a-z0-9]+", "_").Trim('_');
+        return System.Text.RegularExpressions.Regex.Replace(title.ToLowerInvariant(), @"[^a-z0-9]+", "_").Trim('_');
     }
 }
