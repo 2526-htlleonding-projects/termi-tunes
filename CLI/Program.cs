@@ -34,6 +34,7 @@ static class Program
         typeof(ChangeThemeOptions),
         typeof(SpotifyModeOptions),
         typeof(SpotifyAuthOptions),
+        typeof(SubsonicAuthOptions),
         typeof(LocalModeOptions),
         typeof(ChangeDeviceOptions),
         typeof(ListDevicesOptions)
@@ -163,13 +164,18 @@ static class Program
             lyricsProvider = spotifyBackend;
         }
 
+        // Plays through the same local player, so in-process playback is still awaited by Main.
+        var subsonicBackend = new SubsonicPlayer.SubsonicBackend(localBackend);
+
         var controller = new PlaybackController(
             localBackend,
             spotifyBackend,
             store,
             metadataProvider,
             lyricsProvider,
-            ResolveLibraryRoot());
+            ResolveLibraryRoot(),
+            subsonicBackend,
+            completionOnly ? null : subsonicBackend); // completion stays fast and offline
         await controller.InitializeAsync();
         return (controller, localBackend);
     }

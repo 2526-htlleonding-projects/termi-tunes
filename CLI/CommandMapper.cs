@@ -34,6 +34,13 @@ public static class CommandMapper
             ChangeThemeOptions o => new ChangeTheme { ThemeName = o.ThemeName },
             SpotifyModeOptions _ => new SwitchSpotifyMode(),
             SpotifyAuthOptions _ => new SpotifyAuth(),
+            SubsonicAuthOptions o => new SubsonicAuth
+            {
+                ServerUrl = o.ServerUrl,
+                Username = o.Username,
+                UseApiKey = o.UseApiKey,
+                Logout = o.Logout
+            },
             LocalModeOptions _ => new SwitchLocalMode(),
             ChangeDeviceOptions o => new ChangeDevice { DeviceName = o.DeviceName },
             ListDevicesOptions _ => new ListDevices(),

@@ -14,6 +14,7 @@ This repository contains a .NET solution for a terminal music player with local 
 - `Data/` - persistence (SQLite `music.db` via `SongService`)
 - `LocalPlayer/` - local playback and metadata integration
 - `SpotifyPlayer/` - Spotify backend (currently mocked)
+- `SubsonicPlayer/` - (Open)Subsonic backend (Navidrome, Gonic, Airsonic, ...)
 - `TUI/` - terminal UI placeholder
 
 ## Build and test
@@ -83,6 +84,24 @@ For non-`.wav` local playback on Linux, install `ffplay` (ffmpeg package).
 
 Run `spotify-auth` to initialize Spotify OAuth. The CLI prompts for your Spotify Client ID, opens the browser for consent, waits for a local callback, and falls back to manual redirect-URL paste if needed. Tokens are stored in a separate local file at `~/.config/termi-tunes/spotify-auth.json`.
 
+### OpenSubsonic servers
+
+TermiTunes can search and play songs from any (Open)Subsonic server, such as Navidrome, Gonic or Airsonic. Log in once:
+
+```bash
+dotnet run --project CLI -- subsonic-auth https://music.example.com -u alice   # asks for the password
+dotnet run --project CLI -- subsonic-auth https://music.example.com --api-key  # OpenSubsonic API key instead
+dotnet run --project CLI -- subsonic-auth --logout
+```
+
+The password or key is asked for without echo, or read from `TERMITUNES_SUBSONIC_PASSWORD` / `TERMITUNES_SUBSONIC_API_KEY`, so it never has to be typed as an argument. The login is checked against the server before it is saved.
+
+After that, `search`, `play`, `queue` and `add` also find songs on the server once local matches run out. Server songs get nicknames and can be put in playlists like local ones. Search still works offline: an unreachable server only prints a warning.
+
+- Login: `~/.config/termi-tunes/subsonic.json`, readable by the owner only. With a password, only the salted token (`md5(password + salt)`) is stored, never the password itself. That token still logs in to the server, so treat the file as a secret.
+- Playback: a song is downloaded to `~/.cache/termi-tunes/subsonic/` (or `$XDG_CACHE_HOME`) and played by the local player, so pause, resume, stop and background playback work as for local files. The cache keeps the 100 most recently played songs.
+- Use `https`: with plain `http`, the login token travels unencrypted.
+
 ### Important
 
 `run` is **not** a TermiTunes verb.  
@@ -108,6 +127,7 @@ Use `dotnet run --project CLI -- <verb> [args]` where `<verb>` is one of the CLI
 - `ctheme <themeName>`
 - `spotify-auth`
 - `spotify`
+- `subsonic-auth [serverUrl] [-u user] [--api-key] [--logout]`
 - `local`
 - `cdevice <deviceName>`
 - `ldevice`

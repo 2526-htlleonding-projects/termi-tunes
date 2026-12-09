@@ -54,6 +54,17 @@ public static class SongFactory
     }
 
     /// <summary>
+    /// Returns a new song from an (Open)Subsonic server; <paramref name="subsonicId"/> is the server's song id.
+    /// </summary>
+    public static Song CreateSubsonic(string title, string artist, TimeSpan duration, string subsonicId, List<Artist> creators)
+    {
+        var cleanTitle = title.Trim();
+        var nickname = GenerateDefaultNickname(cleanTitle);
+
+        return new Song(subsonicId, cleanTitle, artist.Trim(), duration, SongSource.Subsonic, null, nickname, creators);
+    }
+
+    /// <summary>
     /// Normalizes text into a nickname: lowercase ASCII letters and digits joined by underscores.
     /// Returns an empty string when the text has no such characters (e.g. a non-Latin title).
     /// </summary>

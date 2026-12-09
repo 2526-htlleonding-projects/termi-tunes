@@ -125,13 +125,29 @@ public class ChangeThemeOptions
     public string ThemeName { get; set; } = string.Empty;
 }
 
-// -- Spotify mode and devices --
+// -- Spotify, Subsonic and devices --
 
 [Verb("spotify", HelpText = "Switch to spotify-only mode.")]
 public class SpotifyModeOptions { }
 
 [Verb("spotify-auth", HelpText = "Initialize Spotify authentication.")]
 public class SpotifyAuthOptions { }
+
+[Verb("subsonic-auth", HelpText = "Log in to an (Open)Subsonic server, e.g. Navidrome. Its songs then show up in search and play.")]
+public class SubsonicAuthOptions
+{
+    [Value(0, MetaName = "server", HelpText = "Server URL, e.g. https://music.example.com")]
+    public string? ServerUrl { get; set; }
+
+    [Option('u', "user", HelpText = "Username (password login). The password is asked for, or read from TERMITUNES_SUBSONIC_PASSWORD.")]
+    public string? Username { get; set; }
+
+    [Option("api-key", HelpText = "Log in with an OpenSubsonic API key instead (asked for, or read from TERMITUNES_SUBSONIC_API_KEY).")]
+    public bool UseApiKey { get; set; }
+
+    [Option("logout", HelpText = "Remove the stored Subsonic login.")]
+    public bool Logout { get; set; }
+}
 
 [Verb("local", HelpText = "Switch to local playback mode.")]
 public class LocalModeOptions { }

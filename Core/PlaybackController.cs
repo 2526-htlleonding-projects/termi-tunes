@@ -16,6 +16,8 @@ public class PlaybackController
     private readonly IMetadataProvider _localMetadata;
     private readonly ILyricsProvider _lyricsProvider;
     private readonly string _libraryRoot;
+    private readonly IMusicBackend? _subsonic;
+    private readonly ICatalogProvider? _subsonicCatalog;
     private readonly Random _random = new();
 
     public PlaybackController(
@@ -24,7 +26,9 @@ public class PlaybackController
         IPlaybackStore store,
         IMetadataProvider localMetadata,
         ILyricsProvider lyricsProvider,
-        string libraryRoot)
+        string libraryRoot,
+        IMusicBackend? subsonic = null,
+        ICatalogProvider? subsonicCatalog = null)
     {
         _local = local;
         _spotify = spotify;
@@ -32,6 +36,8 @@ public class PlaybackController
         _localMetadata = localMetadata;
         _lyricsProvider = lyricsProvider;
         _libraryRoot = libraryRoot;
+        _subsonic = subsonic;
+        _subsonicCatalog = subsonicCatalog;
     }
 
     public Task InitializeAsync() => _store.InitializeAsync();
@@ -221,7 +227,51 @@ public class PlaybackController
             }
         }
 
+        if (songs.Count < limit)
+        {
+            await AddSubsonicResultsAsync(query, limit, songs, existing);
+        }
+
         return songs;
+    }
+
+    /// <summary>
+    /// Tops up <paramref name="songs"/> with matches from the Subsonic server, if one is set up.
+    /// A server that cannot be reached does not break the search: local results are still returned.
+    /// </summary>
+    private async Task AddSubsonicResultsAsync(string query, int limit, List<Song> songs, HashSet<string> existing)
+    {
+        if (_subsonicCatalog is not { IsConfigured: true })
+        {
+            return;
+        }
+
+        IReadOnlyList<Song> remote;
+        try
+        {
+            remote = await _subsonicCatalog.SearchAsync(query, limit);
+        }
+        catch (RemoteServiceException ex)
+        {
+            Console.Error.WriteLine($"Subsonic search skipped: {ex.Message}");
+            return;
+        }
+
+        foreach (var found in remote)
+        {
+            if (!existing.Add($"{found.Source}:{found.Id}"))
+            {
+                continue;
+            }
+
+            await _store.UpsertSongAsync(found);
+            await EnsureUniqueNicknameAsync(found);
+            songs.Add(await _store.GetSongAsync(found.Id, found.Source) ?? found);
+            if (songs.Count >= limit)
+            {
+                break;
+            }
+        }
     }
 
     public async Task<IReadOnlyList<Song>> SearchCatalog(string query, int limit = 10)
@@ -414,7 +464,12 @@ public class PlaybackController
         }
     }
 
-    private IMusicBackend BackendFor(Song song) => song.Source == SPOTIFY ? _spotify : _local;
+    private IMusicBackend BackendFor(Song song) => song.Source switch
+    {
+        SPOTIFY => _spotify,
+        SongSource.Subsonic => _subsonic ?? throw new BackendUnavailableException("subsonic"),
+        _ => _local
+    };
 
     private async Task<bool> IsSpotifyOnlyModeAsync()
         => string.Equals(await _store.GetSettingAsync("mode"), "spotify", StringComparison.OrdinalIgnoreCase);
@@ -732,6 +787,22 @@ public class PlaybackController
         }
 
         await authBackend.AuthenticateAsync();
+    }
+
+    private ISubsonicAuthBackend SubsonicAuthBackend()
+        => _subsonic as ISubsonicAuthBackend
+           ?? throw new InvalidPlaybackStateException("connect to subsonic", "subsonic backend does not support login");
+
+    public async Task SubsonicLogin(string serverUrl, string? username, string? password, string? apiKey)
+    {
+        var server = await SubsonicAuthBackend().LoginAsync(serverUrl, username, password, apiKey);
+        Console.WriteLine($"Connected to {server}. Subsonic songs now show up in search and play.");
+    }
+
+    public async Task SubsonicLogout()
+    {
+        var removed = await SubsonicAuthBackend().LogoutAsync();
+        Console.WriteLine(removed ? "Subsonic credentials removed." : "No Subsonic server was set up.");
     }
 }
 
